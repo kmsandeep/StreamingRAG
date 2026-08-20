@@ -1,0 +1,61 @@
+spring:
+  application:
+    name: streaming-rag
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      # acks=all: broker acknowledges only after all in-sync replicas have written.
+      # For a single-broker dev setup this equals acks=1, but setting it correctly
+      # now means no change needed when moving to a replicated production cluster.
+      acks: all
+      retries: 3
+      properties:
+        # Idempotent producer: Kafka deduplicates retried messages within a producer session.
+        # Combined with acks=all, this gives exactly-once semantics at the producer level
+        # without needing full transactions (which add latency).
+        enable.idempotence: "true"
+        # Required by idempotent producer: caps in-flight requests per connection
+        # to maintain ordering guarantees even with retries.
+        max.in.flight.requests.per.connection: "5"
+        # Small batching window: trade 5ms of latency for higher throughput on burst traffic.
+        # Set to 0 for lowest possible latency (each record sent immediately).
+        linger.ms: "5"
+    admin:
+      # KafkaAdmin will call CreateTopics for any NewTopic @Bean on startup.
+      # Belt-and-suspenders alongside kafka-init in docker-compose.yml.
+      auto-create: true
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+server:
+  port: ${SERVER_PORT:8080}
+
+logging:
+  level:
+    org.sandeep.streamingrag: INFO
+    org.springframework.kafka: WARN
+    org.apache.kafka: WARN
+
+---
+# Producer profile: run as a CLI tool, no web server
+spring:
+  config:
+    activate:
+      on-profile: producer
+  main:
+    web-application-type: none
+
+---
+# Consumer profile (Phase 2): headless consumer, no web server
+spring:
+  config:
+    activate:
+      on-profile: consumer
+  main:
+    web-application-type: none
