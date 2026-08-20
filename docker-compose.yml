@@ -1,15 +1,21 @@
 # =============================================================
 # Streaming RAG — Docker Compose
-# Phase 1: Infrastructure skeleton
+# Phase 2: Infrastructure + ingestion consumer + observability
 #
 # Usage:
-#   Start infra only:    docker compose up -d
-#   Start everything:    docker compose --profile app up -d
-#   Rebuild app images:  docker compose --profile app build
-#   Tear down + volumes: docker compose down -v
-#   View Kafka topic:    docker compose exec kafka kafka-console-consumer.sh \
-#                          --bootstrap-server localhost:9092 \
-#                          --topic doc-events --from-beginning
+#   Start infra only:       docker compose up -d
+#   Start everything:       docker compose --profile app up -d
+#   Rebuild app images:     docker compose --profile app build
+#   Tear down + volumes:    docker compose down -v
+#   View Kafka topic:       docker compose exec kafka kafka-console-consumer.sh \
+#                             --bootstrap-server localhost:9092 \
+#                             --topic doc-events --from-beginning
+#   Consumer group lag:     docker compose exec kafka kafka-consumer-groups.sh \
+#                             --bootstrap-server localhost:9092 \
+#                             --describe --group rag-ingest
+#   Grafana:                http://localhost:3000  (admin / admin)
+#   Prometheus:             http://localhost:9090
+#   Consumer metrics:       http://localhost:8081/actuator/prometheus
 # =============================================================
 
 networks:
@@ -19,6 +25,8 @@ networks:
 volumes:
   qdrant-storage:
   redis-data:
+  prometheus-data:
+  grafana-data:
 
 services:
 
@@ -36,41 +44,41 @@ services:
   #   EXTERNAL  (port 29092) — exposed to the host for local producer/consumer
   # -----------------------------------------------------------
   kafka:
-    image: bitnami/kafka:3.7
+    image: confluentinc/cp-kafka:8.0.7
     hostname: kafka
     networks: [ rag-net ]
     ports:
       - "29092:29092"      # host access; services inside Docker use kafka:9092
     environment:
       # KRaft identity
-      KAFKA_CFG_NODE_ID: "1"
-      KAFKA_CFG_PROCESS_ROLES: "broker,controller"
-      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"   # base64url-encoded UUID; fixed for dev
 
       # Listener configuration
-      KAFKA_CFG_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092"
-      KAFKA_CFG_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092"
-      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
-      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
-      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
-      ALLOW_PLAINTEXT_LISTENER: "yes"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
 
       # Single-broker: replication factors must be <= broker count
-      KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: "1"
-      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
-      KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
-      KAFKA_CFG_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
 
       # Disable auto-creation; topics are defined explicitly in kafka-init
-      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
 
       # Retention: 7 days / 1 GB per partition (defaults — tune for your data volume)
-      KAFKA_CFG_LOG_RETENTION_HOURS: "168"
-      KAFKA_CFG_LOG_SEGMENT_BYTES: "1073741824"
+      KAFKA_LOG_RETENTION_HOURS: "168"
+      KAFKA_LOG_SEGMENT_BYTES: "1073741824"
     healthcheck:
-      test: [ "CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1" ]
+      test: [ "CMD-SHELL", "nc -z localhost 9092" ]
       interval: 10s
-      timeout: 10s
+      timeout: 5s
       retries: 12
       start_period: 30s
 
@@ -82,7 +90,7 @@ services:
   # app containers wait for this to finish.
   # -----------------------------------------------------------
   kafka-init:
-    image: bitnami/kafka:3.7
+    image: confluentinc/cp-kafka:8.0.7
     networks: [ rag-net ]
     depends_on:
       kafka:
@@ -157,6 +165,67 @@ services:
       timeout: 5s
       retries: 5
 
+  # -----------------------------------------------------------
+  # PROMETHEUS — Metrics collection
+  #
+  # Part of base infra (no 'app' profile required) so dashboards are always
+  # available for inspection. Scrape targets will show as DOWN until the
+  # ingestion-consumer container is running — that's expected and harmless.
+  #
+  # Why scrape pull model (not Pushgateway)?
+  #   The ingestion consumer is a long-lived daemon. Prometheus's pull model is
+  #   correct for persistent processes: it polls /actuator/prometheus every 15s.
+  #   Pushgateway is only for short-lived batch jobs that finish before a scrape.
+  # -----------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    hostname: prometheus
+    networks: [ rag-net ]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle         # allows POST /prometheus/-/reload to hot-reload config
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # -----------------------------------------------------------
+  # GRAFANA — Dashboards
+  #
+  # Prometheus datasource is auto-provisioned from
+  # grafana/provisioning/datasources/prometheus.yml so the UI is ready
+  # on first boot without manual configuration.
+  # Default credentials: admin / admin (change on first login for production).
+  # -----------------------------------------------------------
+  grafana:
+    image: grafana/grafana:10.4.0
+    hostname: grafana
+    networks: [ rag-net ]
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -sf http://localhost:3000/api/health || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   # =============================================================
   # APPLICATION SERVICES — Phase placeholders
   # Require: docker compose --profile app up
@@ -170,6 +239,8 @@ services:
       context: .
       dockerfile: Dockerfile
     networks: [ rag-net ]
+    ports:
+      - "8081:8081"    # actuator/prometheus scrape endpoint — see application.yml consumer profile
     environment:
       SPRING_PROFILES_ACTIVE: consumer
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092

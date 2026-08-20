@@ -54,7 +54,29 @@ public class KafkaConfig {
     }
 
     /**
-     * doc-events — primary ingestion topic.
+     * DLQ-specific KafkaTemplate, typed Object/Object so DeadLetterPublishingRecoverer
+     * can publish the failed ConsumerRecord without type-casting issues.
+     *
+     * Why a separate template instead of reusing the typed KafkaTemplate<String, DocEvent>?
+     * DeadLetterPublishingRecoverer expects KafkaOperations<Object, Object>. The typed
+     * template would require an unsafe cast. A dedicated template is cleaner and avoids
+     * accidentally using it for business publishes (it's @Qualifier-gated).
+     */
+    @Bean("dlqKafkaTemplate")
+    public KafkaTemplate<Object, Object> dlqKafkaTemplate(KafkaProperties kafkaProperties) {
+        Map<String, Object> props = kafkaProperties.buildProducerProperties(null);
+        props.put(JsonSerializer.ADD_TYPE_INFO_HEADERS, false);
+        // Use class config keys instead of passing typed Serializer instances —
+        // avoids type-inference conflict between Serializer<String> and Serializer<Object>.
+        props.put(org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class);
+        props.put(org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                JsonSerializer.class);
+        DefaultKafkaProducerFactory<Object, Object> factory = new DefaultKafkaProducerFactory<>(props);
+        return new KafkaTemplate<>(factory);
+    }
+
+    /**
      *
      * 6 partitions rationale:
      * - Allows up to 6 parallel consumers in the rag-ingest consumer group.

@@ -36,6 +36,19 @@ spring:
 server:
   port: ${SERVER_PORT:8080}
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health,info
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    tags:
+      # Attaches application name to every metric for multi-instance Prometheus queries
+      application: ${spring.application.name}
+
 logging:
   level:
     org.sandeep.streamingrag: INFO
@@ -52,10 +65,34 @@ spring:
     web-application-type: none
 
 ---
-# Consumer profile (Phase 2): headless consumer, no web server
+# Consumer profile: headless ingestion daemon.
+#
+# web-application-type: servlet (not none) because we need an HTTP server to
+# expose /actuator/prometheus for Prometheus scraping. The server has NO business
+# REST endpoints — only actuator. server.port is set to 8081 to avoid conflicting
+# with the query-api (port 8080) when both run on the same host during development.
 spring:
   config:
     activate:
       on-profile: consumer
   main:
-    web-application-type: none
+    web-application-type: servlet
+  kafka:
+    consumer:
+      group-id: rag-ingest
+      # earliest: on first start (or new consumer group), read all existing messages.
+      # This is correct for an ingestion pipeline: we want to index everything in the
+      # topic, not just messages that arrive after the consumer first connects.
+      auto-offset-reset: earliest
+      enable-auto-commit: false  # manual ack via AckMode.MANUAL_IMMEDIATE in KafkaConsumerConfig
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        # Trust our model package for JsonDeserializer. Using the specific package
+        # (not "*") limits the attack surface if a malicious __TypeId__ header is ever
+        # injected — though we disabled those headers on the producer side.
+        spring.json.trusted.packages: "org.sandeep.streamingrag.model"
+
+server:
+  port: ${CONSUMER_SERVER_PORT:8081}
+

@@ -41,6 +41,23 @@
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
 
+        <!-- Actuator — exposes /actuator/prometheus, /actuator/health, /actuator/info -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <!--
+            Prometheus registry — converts Micrometer meters to Prometheus text format.
+            Trade-off: pull model (Prometheus scrapes /actuator/prometheus) vs push model
+            (Pushgateway). Pull is correct for long-lived daemons like this consumer.
+            Pushgateway is only for short-lived batch jobs that finish before a scrape interval.
+        -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+
         <!-- Lombok — @Slf4j, @RequiredArgsConstructor, etc. -->
         <dependency>
             <groupId>org.projectlombok</groupId>
@@ -57,6 +74,16 @@
         <dependency>
             <groupId>org.springframework.kafka</groupId>
             <artifactId>spring-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--
+            Awaitility — fluent async assertion library for integration tests.
+            Replaces Thread.sleep() with polling + timeout, making tests faster on
+            fast machines and resilient on slow CI.
+        -->
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

@@ -1,0 +1,19 @@
+# Grafana datasource provisioning — Prometheus
+#
+# This file is loaded by Grafana on startup (mounted at /etc/grafana/provisioning/datasources/).
+# It auto-creates the Prometheus datasource so the UI is ready without manual configuration.
+# "version" increments cause Grafana to update the datasource definition on restart.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    version: 1
+    editable: false   # prevent accidental UI edits from overwriting this provisioned config
+    jsonData:
+      timeInterval: "15s"   # must match scrape_interval in prometheus.yml
+      httpMethod: POST       # POST for larger PromQL queries (avoids URL length limits)

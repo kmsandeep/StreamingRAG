@@ -1,0 +1,39 @@
+# Prometheus configuration for Streaming RAG
+#
+# Scrape interval: 15s is the Prometheus default and appropriate for a portfolio system.
+# For production SLO alerting, reduce to 5s for latency-sensitive metrics.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  # External labels are attached to all metrics pushed to remote write or alert manager.
+  # Useful when federating multiple Prometheus instances.
+  external_labels:
+    cluster: streaming-rag-local
+
+scrape_configs:
+
+  # Prometheus self-monitoring — always include so you can detect if Prometheus itself is slow
+  - job_name: prometheus
+    static_configs:
+      - targets: [ 'localhost:9090' ]
+
+  # Ingestion consumer — Spring Boot Actuator Prometheus endpoint
+  # Exposes: rag_events_processed_total, rag_ingestion_latency_seconds,
+  #          jvm_*, process_*, kafka_consumer_* (from Spring Kafka Micrometer binder)
+  - job_name: ingestion-consumer
+    metrics_path: /actuator/prometheus
+    scrape_interval: 15s
+    static_configs:
+      - targets: [ 'ingestion-consumer:8081' ]
+        labels:
+          service: ingestion-consumer
+
+  # Query API (Phase 4) — placeholder, will become active when query-api container runs
+  - job_name: query-api
+    metrics_path: /actuator/prometheus
+    scrape_interval: 15s
+    static_configs:
+      - targets: [ 'query-api:8080' ]
+        labels:
+          service: query-api
