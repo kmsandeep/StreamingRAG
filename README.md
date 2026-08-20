@@ -67,11 +67,95 @@ Observability: Micrometer + Prometheus + Grafana (Phase 6)
 | Phase | Description | Status |
 |---|---|---|
 | **1** | Infrastructure skeleton (Kafka KRaft, Redis, Qdrant) + producer | ✅ Done |
-| **2** | Ingestion consumer with SHA-256 dedup | 🔜 Next |
-| **3** | Chunking + embedding pipeline → Qdrant | 🔜 |
+| **2** | Ingestion consumer with SHA-256 dedup + Prometheus/Grafana | ✅ Done |
+| **3** | Chunking + embedding pipeline → Qdrant | 🔜 Next |
 | **4** | Query API + LLM integration | 🔜 |
 | **5** | Resilience & freshness demo | 🔜 |
 | **6** | Observability, eval set, final README | 🔜 |
+
+---
+
+## Phase 2 — Ingestion Consumer
+
+### What was built
+
+- **`IngestionConsumer`** (`@Profile("consumer")`): Spring Kafka `@KafkaListener` on `doc-events`, consumer group `rag-ingest`. Partition key = `doc_id` guarantees per-document ordering (see Design Decisions).
+- **`DeduplicationService`**: Computes `SHA-256(content)` and stores in Redis under `dedup:{doc_id}`. Returns `true` (process) or `false` (skip) on `checkAndTrack()`. DELETE removes the Redis key.
+- **`IngestionService`**: Routes by `DocOp`. CREATE/UPDATE → dedup check → logs `[WOULD-EMBED]` or `[SKIP-DUP]`. DELETE → logs `[WOULD-DELETE-CHUNKS]`. Phase 3 replaces the `[WOULD-*]` stubs with real chunking/embedding/Qdrant calls.
+- **`KafkaConsumerConfig`**: `AckMode.MANUAL_IMMEDIATE` (see Design Decisions), `ErrorHandlingDeserializer` wrapping `JsonDeserializer`, `DefaultErrorHandler` with `FixedBackOff(1s, 3 retries)`.
+- **`DlqPublisher`**: Routes failed events to `doc-events-dlq` after retries, with structured error headers for replay.
+- **Prometheus + Grafana**: Added to `docker-compose.yml` base infra (always on). Metrics exposed at `:8081/actuator/prometheus`. Grafana auto-provisions Prometheus as datasource.
+
+### Running Phase 2
+
+#### 1. Start all infra (including Prometheus + Grafana)
+
+```bash
+docker compose up -d
+```
+
+New services: **Prometheus** (port 9090), **Grafana** (port 3000, admin/admin).
+
+#### 2. Build and start the ingestion consumer
+
+```bash
+mvn package -DskipTests
+
+# Start consumer (requires Redis and Kafka to be up)
+SPRING_PROFILES_ACTIVE=consumer \
+KAFKA_BOOTSTRAP_SERVERS=localhost:29092 \
+REDIS_HOST=localhost \
+java -jar target/streaming-rag-*.jar
+```
+
+Or via Maven:
+```bash
+mvn spring-boot:run -Dspring-boot.run.profiles=consumer
+```
+
+Consumer actuator: `http://localhost:8081/actuator/health`
+
+#### 3. Publish events and prove deduplication
+
+**Prove dedup (same content → skipped):**
+```bash
+# Publish doc first time
+java -jar target/streaming-rag-*.jar --spring.profiles.active=producer
+
+# Look for [WOULD-EMBED] in consumer logs:
+# [WOULD-EMBED] doc_id=doc-kafka-kraft-001 op=CREATE ~2 chunks
+
+# Publish again (same content, same producer events)
+java -jar target/streaming-rag-*.jar --spring.profiles.active=producer
+
+# Second run shows [SKIP-DUP]:
+# [SKIP-DUP] doc_id=doc-kafka-kraft-001 op=CREATE — content hash unchanged, skipping
+```
+
+**Prove UPDATE triggers re-processing:**
+The producer already publishes an UPDATE for `doc-kafka-kraft-001` with changed content — you'll see `[WOULD-EMBED]` for the UPDATE even after the first CREATE was already processed.
+
+**Check consumer group lag:**
+```bash
+docker compose exec kafka kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 \
+  --group rag-ingest \
+  --describe
+```
+
+#### 4. View metrics in Grafana
+
+1. Open `http://localhost:3000` (admin / admin)
+2. **Explore** → select Prometheus datasource
+3. Try queries:
+   - `rag_events_processed_total` — event count by op + result
+   - `rag_ingestion_latency_seconds_bucket` — ingestion freshness histogram
+
+### Design decision: AckMode.MANUAL_IMMEDIATE
+
+Spring Kafka 3.x requires `AckMode.MANUAL` or `MANUAL_IMMEDIATE` for the container to inject `Acknowledgment` into the listener method. `AckMode.RECORD` auto-commits but will not populate `Acknowledgment` — using it with an `Acknowledgment` parameter causes `IllegalStateException` at runtime.
+
+`MANUAL_IMMEDIATE` was chosen over `MANUAL` because offsets commit the instant `ack.acknowledge()` is called (in `IngestionService.process()` on the success path), rather than being batched to the next poll cycle. This gives tighter durability guarantees: a JVM crash after processing but before the next poll will still lose at most one record (which will be re-delivered due to uncommitted offset), not an entire poll batch.
 
 ---
 
