@@ -33,6 +33,28 @@ spring:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
 
+# Qdrant vector database — connection config for QdrantService
+qdrant:
+  host: ${QDRANT_HOST:localhost}
+  port: ${QDRANT_PORT:6333}
+  collection: ${QDRANT_COLLECTION:doc-chunks}
+
+# Embedding service — base URL for EmbeddingClient HTTP calls
+embedding:
+  service:
+    url: ${EMBEDDING_SERVICE_URL:http://localhost:8001}
+
+# Text chunker — character-based token approximation (4 chars ≈ 1 token)
+chunker:
+  chunk-size-chars: ${CHUNKER_CHUNK_SIZE_CHARS:2000}   # ~500 tokens
+  overlap-chars: ${CHUNKER_OVERLAP_CHARS:200}            # ~50 tokens overlap
+
+# HTTP client timeouts (used by RestTemplateConfig)
+http:
+  client:
+    connect-timeout-ms: 5000
+    read-timeout-ms: 60000
+
 server:
   port: ${SERVER_PORT:8080}
 

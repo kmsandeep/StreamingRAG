@@ -80,6 +80,22 @@ class IngestionConsumerIntegrationTest {
     @MockBean(name = "dlqKafkaTemplate")
     private KafkaTemplate<Object, Object> dlqKafkaTemplate;
 
+    /*
+     * Mock Phase 3 infrastructure beans so their @PostConstruct / startup calls
+     * don't try to reach Qdrant, the embedding service, or Redis — none of which
+     * exist in this embedded-Kafka integration test.
+     * The transport-layer test (IngestionConsumer → IngestionService) doesn't need
+     * these beans to be functional.
+     */
+    @MockBean
+    private org.sandeep.streamingrag.service.QdrantService qdrantService;
+
+    @MockBean
+    private org.sandeep.streamingrag.client.EmbeddingClient embeddingClient;
+
+    @MockBean
+    private org.sandeep.streamingrag.service.TextChunker textChunker;
+
     private static final String TOPIC = "doc-events";
 
     // ------------------------------------------------------------------

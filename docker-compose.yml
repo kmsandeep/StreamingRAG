@@ -17,7 +17,7 @@
 #   Prometheus:             http://localhost:9090
 #   Consumer metrics:       http://localhost:8081/actuator/prometheus
 # =============================================================
-
+name: streaming-rag
 networks:
   rag-net:
     driver: bridge
@@ -27,6 +27,8 @@ volumes:
   redis-data:
   prometheus-data:
   grafana-data:
+  # bge-small model cache — survives container recreation without re-downloading ~134MB
+  bge-model-cache:
 
 services:
 
@@ -98,18 +100,18 @@ services:
     entrypoint: [ "/bin/bash", "-c" ]
     command:
       - |
-        kafka-topics.sh --create --if-not-exists \
+        kafka-topics --create --if-not-exists \
           --topic doc-events \
           --bootstrap-server kafka:9092 \
           --partitions 6 \
           --replication-factor 1 && \
-        kafka-topics.sh --create --if-not-exists \
+        kafka-topics --create --if-not-exists \
           --topic doc-events-dlq \
           --bootstrap-server kafka:9092 \
           --partitions 1 \
           --replication-factor 1 && \
         echo "=== Topics created ===" && \
-        kafka-topics.sh --describe --bootstrap-server kafka:9092
+        kafka-topics --describe --bootstrap-server kafka:9092
 
   # -----------------------------------------------------------
   # REDIS
@@ -160,7 +162,7 @@ services:
     volumes:
       - qdrant-storage:/qdrant/storage
     healthcheck:
-      test: [ "CMD-SHELL", "curl -sf http://localhost:6333/health || exit 1" ]
+      test: [ "CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/6333' 2>/dev/null && echo ok || exit 1" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -233,6 +235,27 @@ services:
   # Run 'docker compose --profile app build' first.
   # =============================================================
 
+  embedding-service:
+    profiles: [ app ]
+    build:
+      context: ./embedding-service
+      dockerfile: Dockerfile
+    networks: [ rag-net ]
+    ports:
+      - "8001:8001"
+    environment:
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-BAAI/bge-small-en-v1.5}
+    volumes:
+      # Mount model cache so bge-small survives container recreation without re-downloading.
+      # If the volume is empty (first run), the model baked into the image is used.
+      - bge-model-cache:/root/.cache/huggingface/hub
+    healthcheck:
+      test: [ "CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\" || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s   # model loading takes ~5s on first run from image cache
+
   ingestion-consumer:
     profiles: [ app ]
     build:
@@ -258,25 +281,9 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      embedding-service:
+        condition: service_healthy
     restart: on-failure
-
-  embedding-service:
-    profiles: [ app ]
-    build:
-      context: ./embedding-service
-      dockerfile: Dockerfile
-    networks: [ rag-net ]
-    ports:
-      - "8001:8001"
-    environment:
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-small}
-    healthcheck:
-      test: [ "CMD-SHELL", "curl -sf http://localhost:8001/health || exit 1" ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
 
   query-api:
     profiles: [ app ]

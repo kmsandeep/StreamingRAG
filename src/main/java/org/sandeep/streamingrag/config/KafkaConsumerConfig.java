@@ -111,7 +111,10 @@ public class KafkaConsumerConfig {
         factory.setConsumerFactory(consumerFactory);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         factory.setCommonErrorHandler(errorHandler);
-        factory.setConcurrency(1);  // increase to 6 in Phase 3
+        factory.setConcurrency(3);  // Phase 3: 3 threads — embedding HTTP call adds I/O latency.
+        // 3 threads allows 3 partitions to process in parallel, saturating the single-CPU
+        // embedding container without overloading it. Increase to 6 when the embedding
+        // service scales to multiple workers.
         return factory;
     }
 

@@ -29,6 +29,17 @@ scrape_configs:
         labels:
           service: ingestion-consumer
 
+  # Embedding service — FastAPI with prometheus-fastapi-instrumentator
+  # Exposes: http_requests_total, http_request_duration_seconds (per endpoint)
+  # Useful for tracking embedding latency per batch size and detecting model cold-starts.
+  - job_name: embedding-service
+    metrics_path: /metrics
+    scrape_interval: 15s
+    static_configs:
+      - targets: [ 'embedding-service:8001' ]
+        labels:
+          service: embedding-service
+
   # Query API (Phase 4) — placeholder, will become active when query-api container runs
   - job_name: query-api
     metrics_path: /actuator/prometheus

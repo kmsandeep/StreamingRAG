@@ -68,10 +68,94 @@ Observability: Micrometer + Prometheus + Grafana (Phase 6)
 |---|---|---|
 | **1** | Infrastructure skeleton (Kafka KRaft, Redis, Qdrant) + producer | ✅ Done |
 | **2** | Ingestion consumer with SHA-256 dedup + Prometheus/Grafana | ✅ Done |
-| **3** | Chunking + embedding pipeline → Qdrant | 🔜 Next |
-| **4** | Query API + LLM integration | 🔜 |
+| **3** | Chunking + embedding pipeline → Qdrant | ✅ Done |
+| **4** | Query API + LLM integration | 🔜 Next |
 | **5** | Resilience & freshness demo | 🔜 |
 | **6** | Observability, eval set, final README | 🔜 |
+
+---
+
+## Phase 3 — Chunking + Embedding Pipeline → Qdrant
+
+### What was built
+
+- **`TextChunker`**: Word-boundary–aware sliding-window splitter. Configurable `chunker.chunk-size-chars` (default 2000 ≈ 500 tokens) and `chunker.overlap-chars` (default 200 ≈ 50 tokens). Chunk IDs are `{doc_id}_{index}` — deterministic, meaning the same document always produces identical IDs.
+- **`EmbeddingClient`**: HTTP client (RestTemplate) that batch-POSTs chunks to the Python embedding service at `/embed`. Throws `EmbeddingServiceException` (unchecked) on any HTTP/network failure so the consumer's retry/DLQ path is triggered.
+- **`QdrantService`**: REST client for Qdrant. `@PostConstruct` creates the collection if absent (safe to call multiple times). `upsertChunks` uses `PUT /collections/{name}/points?wait=true` — `wait=true` makes the call synchronous so vectors are queryable before the method returns. `deleteByDocId` uses Qdrant's payload filter API to remove all points with matching `doc_id`.
+- **`IngestionService`** (Phase 3 wiring): CREATE → dedup → deleteByDocId (no-op if new) → chunk → embed → upsert. UPDATE → dedup → deleteByDocId (tombstone old chunks) → chunk → embed → upsert. DELETE → deleteByDocId → clear Redis dedup key.
+- **Python embedding service** (`embedding-service/`): FastAPI, loads `BAAI/bge-small-en-v1.5` at startup (locally — no API key needed). Applies L2 normalization so cosine similarity == dot-product in Qdrant. Prometheus metrics exposed at `/metrics`.
+
+### Running Phase 3 end-to-end
+
+#### 1. Start all services (infra + app)
+
+```bash
+# Build and start everything (first run downloads bge-small model — ~130 MB, takes ~2 min)
+docker compose --profile app build
+docker compose --profile app up -d
+
+# Check the embedding service is ready (model loading takes ~60 s on first start)
+docker compose logs -f embedding-service
+# Ready when you see: INFO: Application startup complete.
+```
+
+#### 2. Publish test documents
+
+```bash
+mvn package -DskipTests
+
+# Publish the 5 sample events (3 CREATE, 1 UPDATE, 1 DELETE)
+java -jar target/streaming-rag-*.jar --spring.profiles.active=producer \
+  --kafka.bootstrap-servers=localhost:29092
+```
+
+#### 3. Verify documents are in Qdrant
+
+```bash
+# Total points in collection
+curl -s http://localhost:6333/collections/doc-chunks/points/count | jq .
+
+# List first 5 points with their doc_id payload
+curl -s "http://localhost:6333/collections/doc-chunks/points/scroll?limit=5" \
+  | jq '.result.points[].payload.doc_id'
+```
+
+Expected: 3 documents × ~1-3 chunks each = 3–9 points (DELETE removes `doc-deprecated-004`; UPDATE re-embeds `doc-kafka-kraft-001`).
+
+#### 4. Verify UPDATE replaces chunks
+
+```bash
+# Publish same doc with updated content
+curl -X POST http://localhost:8001/embed \
+  -H "Content-Type: application/json" \
+  -d '{"chunks":[{"chunk_id":"test","text":"New content for the doc"}]}'
+
+# Then query Qdrant — old chunks for doc-kafka-kraft-001 should be gone, new ones present
+curl -s "http://localhost:6333/collections/doc-chunks/points/scroll?limit=20" \
+  | jq '[.result.points[] | select(.payload.doc_id == "doc-kafka-kraft-001") | .payload.chunk_index]'
+```
+
+#### 5. Inspect embedding service metrics
+
+```bash
+# Prometheus metrics (scrape endpoint)
+curl -s http://localhost:8001/metrics | grep embedding
+
+# JSON health
+curl -s http://localhost:8001/health
+```
+
+### Design decision: deterministic UUID for Qdrant point IDs
+
+Qdrant requires UUID point IDs. We derive them via `UUID.nameUUIDFromBytes(chunkId.getBytes(UTF-8))` — the same `doc-001_0` string always maps to the same UUID. This makes upserts idempotent: re-processing the same event (due to Kafka at-least-once delivery) overwrites the existing point rather than inserting a duplicate. Without this, repeated processing would accumulate stale duplicate vectors.
+
+### Design decision: L2 normalization on bge-small
+
+`bge-small-en-v1.5` is trained with cosine similarity. After L2 normalization (applied in the Python service), cosine similarity == dot-product. Qdrant's `Distance.COSINE` collection type handles this correctly, and the HNSW index uses SIMD-accelerated dot-product arithmetic for maximum throughput.
+
+### Design decision: REST over gRPC for Qdrant
+
+The Qdrant gRPC Java client adds ~30 JARs to the classpath and requires Protobuf/gRPC setup. The REST API achieves the same throughput at our ingestion rate (< 10k docs/hour) and is trivially debuggable with `curl`. Switch to gRPC only if latency profiling shows HTTP overhead is a bottleneck at production scale.
 
 ---
 

@@ -5,55 +5,58 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.sandeep.streamingrag.client.EmbeddingClient;
+import org.sandeep.streamingrag.client.dto.EmbedResponse;
 import org.sandeep.streamingrag.config.MetricsConfig;
+import org.sandeep.streamingrag.model.Chunk;
 import org.sandeep.streamingrag.model.DocEvent;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Core ingestion pipeline — routes document events to the correct handler based on operation type.
+ * Core ingestion pipeline — routes document events through chunking, embedding, and Qdrant.
  *
- * Phase 2 behaviour:
- *   - CREATE / UPDATE: dedup-check → if new/changed: log [WOULD-EMBED], record metrics
- *                                   → if duplicate: log [SKIP-DUP], record metrics
- *   - DELETE:          always:       log [WOULD-DELETE-CHUNKS], record metrics
+ * Phase 3 behaviour:
+ *   CREATE:  dedup-check → chunk → embed → Qdrant upsert
+ *   UPDATE:  dedup-check → delete all existing Qdrant chunks → chunk → embed → Qdrant upsert
+ *            (delete-before-upsert because chunk boundaries shift on content edits)
+ *   DELETE:  delete all Qdrant chunks → remove Redis dedup key
  *
- * Phases 3+ will replace the [WOULD-*] log lines with real chunking, embedding,
- * and Qdrant upsert/delete calls. The routing and dedup logic here stays unchanged.
+ * Why delete before re-embed on UPDATE (not diff)?
+ *   Chunk boundaries shift whenever text is inserted or removed (a mid-document insertion
+ *   shifts all subsequent chunk indices). A diff would need to compare old/new chunk text,
+ *   handle partial overlaps, and re-number IDs — complex and fragile. The tombstone-and-
+ *   reinsert approach is simpler, correct, and idempotent: the same event processed twice
+ *   produces the same Qdrant state.
  *
  * Error contract:
- *   On any exception, the counter is incremented with result=dead_lettered, then the
- *   exception is re-thrown. The caller (IngestionConsumer) does NOT catch it — Spring
- *   Kafka's DefaultErrorHandler will retry up to 3 times, then route to doc-events-dlq.
- *   Acknowledgment.acknowledge() is only called on success paths, so Kafka offsets are
- *   only committed after a record completes successfully or is sent to the DLQ.
+ *   Any exception propagates unchecked to Spring Kafka's DefaultErrorHandler:
+ *     → 3 retries with 1s FixedBackOff
+ *     → DLQ (doc-events-dlq) after exhausting retries
+ *   Acknowledgment.acknowledge() is only called on the success path, so offsets
+ *   are not committed until the record is fully processed or routed to the DLQ.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class IngestionService {
 
-    /*
-     * Rough token estimation for chunk count logging.
-     * 1 token ≈ 4 characters for English prose (OpenAI's rule of thumb).
-     * This is only used for the Phase 2 [WOULD-EMBED] log message — Phase 3's
-     * real chunker uses a proper token counter (e.g., via the tokenizer library).
-     */
-    private static final int CHARS_PER_TOKEN = 4;
-    private static final int CHUNK_SIZE_TOKENS = 500;
-
     private final DeduplicationService deduplicationService;
+    private final TextChunker textChunker;
+    private final EmbeddingClient embeddingClient;
+    private final QdrantService qdrantService;
     private final MeterRegistry meterRegistry;
 
     /**
      * Entry point called by IngestionConsumer for each Kafka record.
      *
      * @param event the deserialized document event
-     * @param ack   Kafka acknowledgment — must be called exactly once per successful record
+     * @param ack   Kafka acknowledgment — called exactly once after successful processing
      */
     public void process(DocEvent event, Acknowledgment ack) {
         try {
@@ -77,24 +80,39 @@ public class IngestionService {
 
     private void handleUpsert(DocEvent event) {
         boolean shouldProcess = deduplicationService.checkAndTrack(event);
-
         if (!shouldProcess) {
-            log.info("[SKIP-DUP]    doc_id={} op={} — content hash unchanged, skipping",
+            log.info("[SKIP-DUP] doc_id={} op={} — content hash unchanged, skipping",
                     event.docId(), event.op());
             counter(event.op().name(), MetricsConfig.RESULT_SKIPPED).increment();
             return;
         }
 
-        int estimatedChunks = estimateChunks(event.content());
-        log.info("[WOULD-EMBED] doc_id={} op={} source={} ~{} chunks — Phase 3 will chunk+embed here",
-                event.docId(), event.op(), event.source(), estimatedChunks);
+        // For UPDATE: delete all existing chunks first. Chunk boundaries shift when
+        // content changes, so we can't rely on old chunk IDs still being valid.
+        // For CREATE: there are no prior chunks — deleteByDocId is a no-op.
+        qdrantService.deleteByDocId(event.docId());
+
+        List<Chunk> chunks = textChunker.chunk(event);
+        if (chunks.isEmpty()) {
+            log.warn("[SKIP-EMPTY] doc_id={} op={} — content produced no chunks, skipping embed",
+                    event.docId(), event.op());
+            counter(event.op().name(), MetricsConfig.RESULT_SKIPPED).increment();
+            return;
+        }
+
+        EmbedResponse embedResponse = embeddingClient.embed(chunks);
+        qdrantService.upsertChunks(chunks, embedResponse.embeddings(), event.source());
+
+        log.info("[INDEXED] doc_id={} op={} source={} chunks={} dim={}",
+                event.docId(), event.op(), event.source(),
+                chunks.size(), embedResponse.dimension());
         counter(event.op().name(), MetricsConfig.RESULT_PROCESSED).increment();
     }
 
     private void handleDelete(DocEvent event) {
-        deduplicationService.checkAndTrack(event);  // removes the Redis dedup key
-        log.info("[WOULD-DELETE-CHUNKS] doc_id={} — Phase 3 will remove all Qdrant chunks here",
-                event.docId());
+        qdrantService.deleteByDocId(event.docId());
+        deduplicationService.checkAndTrack(event);  // removes the Redis dedup key for this doc_id
+        log.info("[DELETED] doc_id={} — all Qdrant chunks removed, dedup key cleared", event.docId());
         counter(event.op().name(), MetricsConfig.RESULT_PROCESSED).increment();
     }
 
@@ -102,10 +120,6 @@ public class IngestionService {
     // Metrics helpers
     // ------------------------------------------------------------------
 
-    /**
-     * Returns (or creates) the counter for a given op + result combination.
-     * Micrometer caches meters by name+tags, so repeated calls are O(1) map lookups.
-     */
     private Counter counter(String op, String result) {
         return Counter.builder(MetricsConfig.EVENTS_PROCESSED)
                 .description("Number of doc-events processed by the ingestion consumer")
@@ -115,17 +129,8 @@ public class IngestionService {
     }
 
     /**
-     * Records how long it took from event publication to consumer processing.
-     *
-     * Why measure this?
-     *   This is the "index freshness" latency — the window during which a published
-     *   document is not yet queryable. For the portfolio demo (Phase 5), we want to
-     *   show that this stays in single-digit seconds under normal conditions and
-     *   grows (consumer lag) during an outage.
-     *
-     * If the event timestamp is malformed (e.g., missing or wrong format), we skip
-     * the timer rather than crashing the consumer. Metric gaps are acceptable; data
-     * loss is not.
+     * Records publish-to-processed latency (index freshness metric).
+     * Skips gracefully if the event timestamp is missing or malformed.
      */
     private void recordLatency(DocEvent event) {
         if (event.timestamp() == null || event.timestamp().isBlank()) return;
@@ -141,14 +146,5 @@ public class IngestionService {
                     event.docId(), event.timestamp(), e.getMessage());
         }
     }
-
-    // ------------------------------------------------------------------
-    // Utilities
-    // ------------------------------------------------------------------
-
-    private int estimateChunks(String content) {
-        if (content == null || content.isBlank()) return 0;
-        int estimatedTokens = content.length() / CHARS_PER_TOKEN;
-        return Math.max(1, (int) Math.ceil((double) estimatedTokens / CHUNK_SIZE_TOKENS));
-    }
 }
+
