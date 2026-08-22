@@ -16,9 +16,12 @@ COPY pyproject.toml .
 # Copy source package before pip install (setuptools needs it for editable installs)
 COPY src/ ./src/
 
+# Upgrade pip and setuptools before installing — the base image ships with an
+# old setuptools that lacks the setuptools.backends module required by pyproject.toml.
+RUN pip install --no-cache-dir --upgrade pip "setuptools>=68"
+
 # Install runtime deps.
 # --extra-index-url: CPU-only PyTorch wheel (~600 MB vs ~4 GB CUDA build).
-# pip install ".[dev]" includes test extras — omit in production.
 RUN pip install --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cpu \
     .

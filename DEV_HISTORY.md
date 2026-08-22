@@ -277,40 +277,143 @@ batch.ids[] Unexpected: 6713a479-...
 | `IngestionConsumerIntegrationTest` | 3 | Integration | `@EmbeddedKafka`, `@SpringBootTest`, `@MockBean` |
 | **Total** | **29** | | |
 
-All 29 tests pass as of Phase 3 integration-fix changes (uncommitted working directory).
+All 29 tests pass as of Phase 3 integration-fix changes. Phase 4 adds 20 more; see cumulative table at the bottom of this document.
 
 ---
 
 ## What's Next
 
-### Phase 4 — Query API + LLM Integration
+### Phase 4 — Query API + LLM Integration *(now complete — see below)*
 
-`POST /query {"question":"..."}` → embed question → Qdrant top-k search → construct prompt with retrieved chunks → Claude (Anthropic) API → return structured JSON:
+---
 
-```json
-{
-  "answer": "...",
-  "sources": [
-    { "doc_id": "...", "source": "...", "chunk_index": 0, "score": 0.87 }
-  ]
-}
-```
+## Phase 4 — Query API + Ollama LLM + Python Package Restructure
 
-Key decisions pending:
-- Same JAR as the ingestion consumer (`query-api` Spring profile) vs a separate Maven module. Recommendation: same JAR, different profile — simpler Docker Compose, shared model classes, no inter-module dependency wiring needed at this scale.
-- `k` for vector search: start with 5, expose as configurable property.
-- Claude model: `claude-3-haiku-20240307` for low latency and cost; upgrade to `claude-3-5-sonnet` if answer quality is insufficient.
+**Commit:** `a235b29` — *Phase 4: Query API (POST /query) + Ollama LLM + Python package restructure*
 
-### Phase 5 — Resilience & Freshness Demo
+### What was built
 
-Script demonstrating:
-1. Publish doc → query it within seconds (freshness proof)
-2. Kill embedding service → consumer lag grows
-3. Restart embedding service → lag drains, no events lost
-4. DLQ behaviour when a doc repeatedly fails
+**Java (query-api profile):**
+
+- **`QueryController`**: `POST /query` endpoint with `@Valid` request validation. Has explicit `MethodArgumentNotValidException` handler declared before the generic `Exception` handler — ordering matters (see bug postmortem below).
+- **`QueryService`**: Full RAG pipeline — embed question → Qdrant top-k search → score filter → `PromptBuilder` → `OllamaClient` → `QueryResponse`. Hedges immediately (skips LLM) when no chunks exceed `query.min-score`.
+- **`OllamaClient`**: `RestTemplate`-based client targeting Ollama's OpenAI-compatible `/v1/chat/completions` endpoint. Provider-agnostic — changing `OLLAMA_BASE_URL` + `OLLAMA_MODEL` switches LLM providers with no code change.
+- **`PromptBuilder`**: Constructs grounded prompts with numbered context blocks. Caps context at `query.max-context-chars` (6000 chars ≈ 1500 tokens) to stay within `llama3.2:3b`'s 4096-token context window.
+- **`QdrantService.searchByVector()`**: Added `POST /collections/{name}/points/search` — returns `List<ScoredPoint>` with payload deserialized into `docId`, `chunkId`, `chunkIndex`, `source`, `text`, `score`.
+- **`OllamaConfig`**, **`QueryRequest/Response/Source`**, **`OllamaException`**, **`QueryException`**: Supporting config and DTOs.
+
+**Python (embedding-service package restructure):**
+
+Flat `main.py` replaced with a proper Python package under `src/embedding_service/`:
+
+| Module | Responsibility |
+|---|---|
+| `app.py` | App factory + `lifespan` context manager that loads `ModelService` into `app.state` |
+| `core/config.py` | `pydantic-settings` `Settings` singleton — typed env var binding |
+| `core/logging.py` | Structured log format setup |
+| `api/routes.py` | `APIRouter`: `/health`, `/embed` endpoints |
+| `schemas/embed.py` | `EmbedRequest`/`EmbedResponse` with field validator |
+| `schemas/health.py` | `HealthResponse` |
+| `services/model_service.py` | `ModelService`: load `SentenceTransformer`, `encode_batch()`, `dimension` |
+| `observability/metrics.py` | `prometheus-fastapi-instrumentator` wiring |
+
+`pyproject.toml` replaces `requirements.txt`. 9 pytest tests.
+
+**Docker Compose:**
+- Added `ollama` service (port 11434), `ollama-init` sidecar (pulls `llama3.2:3b` once on first start), `ollama-data` volume.
+- `query-api` service uses `OLLAMA_BASE_URL`/`OLLAMA_MODEL` (not `ANTHROPIC_API_KEY`).
+
+### Design decisions
+
+**Ollama over Anthropic/OpenAI:**
+No API key, no cost, fully reproducible on any machine with Docker. `llama3.2:3b` is ~2 GB and runs on CPU-only hardware. `OllamaClient` uses the OpenAI-compatible `/v1/chat/completions` schema — switching to OpenAI, Groq, or Together AI requires only env var changes. This is the correct abstraction boundary.
+
+**Hedging when no relevant context:**
+`QueryService` returns a static hedged answer (`"I don't have enough information..."`) without calling Ollama when Qdrant returns zero relevant chunks. Calling the LLM with empty context causes hallucination — the model fabricates plausible-sounding but unsupported answers. The hedge is auditable: `sources: []` signals no grounding. This is not a fallback — it is the correct behavior.
+
+**`ModelService` in `app.state` (not module global):**
+The original flat `main.py` stored the loaded model as a module-level global. This made test injection impossible without patching module internals. Storing the model in `app.state` allows `TestClient` fixtures to inject a `MockModelService` via `app.state.model_service` assignment before the first request — clean dependency injection in tests.
+
+**Same JAR, different profiles:**
+`ingestion-consumer` and `query-api` are the same Spring Boot JAR, activated by different Spring profiles. They share `DocEvent`, `Chunk`, `EmbeddingClient`, and `QdrantService` classes. This avoids inter-module dependency wiring and keeps the project simple for a portfolio piece. In production, splitting them into separate services would isolate deployments and enable independent scaling — a valid future step.
+
+### Issues encountered
+
+**`spring-boot-starter-validation` missing:**
+`@NotBlank` and `@Size` on `QueryRequest` compiled correctly but threw `javax.validation.ValidationException: HV000183` at runtime — no validator was found. Spring Boot does not pull in Hibernate Validator by default; it requires `spring-boot-starter-validation` explicitly. Added to `pom.xml`.
+
+**`@ExceptionHandler` ordering — generic handler intercepts 400:**
+Initial `QueryController` had `@ExceptionHandler(Exception.class)` as the only handler. Spring MVC's `MethodArgumentNotValidException` (triggered by `@Valid`) is a subclass of `Exception`, so the generic handler caught it and returned 500 instead of 400. Fix: added an explicit `@ExceptionHandler(MethodArgumentNotValidException.class)` handler declared *before* the generic one in the class body. Spring resolves `@ExceptionHandler` methods by specificity in declaration order.
+
+**`AssertJ` `.or()` chain on `AbstractStringAssert`:**
+`assertThat(answer).contains("384").or().contains("dimensions")` does not compile — `AbstractStringAssert` has no `.or()` method. AssertJ's `.or()` is on `AbstractBooleanAssert`. Fix: replaced with `.containsAnyOf("384", "dimensions")`.
+
+**Stale `target/` class files:**
+After a failed mid-compile state, `mvn test` produced `NoClassDefFoundError` on a class that existed in source. Fix: `mvn clean test` — always clean when class loading errors appear after partial compilation.
+
+### Test suite (Phase 4 additions)
+
+| Test class | Tests | Scope |
+|---|---|---|
+| `QueryControllerTest` | 7 | `@WebMvcTest` — 200, 400, 502, 500 paths |
+| `QueryServiceTest` | 5 | Unit — embed→search→LLM pipeline, hedging |
+| `PromptBuilderTest` | 5 | Unit — context budget, numbered blocks |
+| `OllamaClientTest` | 3 | Unit — `MockRestServiceServer` |
+| **Total (cumulative)** | **49** | |
+
+---
+
+## Phase 5 — Resilience & Freshness Demo
+
+**Commit:** See next commit after Phase 4.
+
+### What was built
+
+- **`DemoProducer`** (`@Profile("demo")`): `CommandLineRunner` that publishes `--demo.doc-count` events with prefix `--demo.prefix`. Eight content templates covering distinct technical topics from this project — each template embeds `{DOC_ID}` verbatim so vector search can retrieve the exact document. Round-robin template selection ensures well-separated embedding vectors.
+- **`demo.sh`**: Bash script (WSL / Git Bash / Linux / macOS). Six steps: preflight → freshness proof → stop consumer → publish during outage → show lag → restart consumer → poll until lag=0 → no-data-loss query. Asserts on source count to detect hedged vs grounded answers.
+- **`demo.ps1`**: PowerShell equivalent for Windows hosts. Same 6-step structure using `Invoke-RestMethod` + `docker compose` commands.
+- **`application.yml` demo profile**: `web-application-type: none` + `demo.doc-count`/`demo.prefix` properties with defaults.
+
+### Design decisions
+
+**Stop ingestion-consumer (not embedding-service) for the outage demo:**
+The original spec said "kill the embedding service." However, with the current error handling (`DefaultErrorHandler` with `FixedBackOff(1s, 3 retries)` + `DeadLetterPublishingRecoverer`), killing the embedding service causes failed events to be routed to DLQ after 3 retries — offsets are committed and Kafka lag stays near zero. This would not demonstrate lag growth.
+
+Stopping the *ingestion consumer* container is the correct approach for showing Kafka-level lag: with no consumer running, events accumulate as uncommitted offset positions (`LOG-END-OFFSET` grows while `CURRENT-OFFSET` stays fixed). When the consumer restarts, it reads from the last committed offset and processes all buffered events. This is also the more important resilience property to demonstrate for a Kafka-centric system — it proves the event log is a durable buffer that survives consumer failures.
+
+The DLQ-based recovery (embedding service outage → DLQ → manual replay) is a different and complementary resilience property, documented in `DEV_HISTORY.md` as a follow-up.
+
+**Freshness detection via `sources.length > 0`:**
+The poll loop checks `response.sources.length` rather than parsing the LLM answer text. A grounded answer always has at least one source citation. The hedged answer has `sources: []`. This is a binary, reliable signal — no fragile text matching needed.
+
+**8 distinct content templates:**
+Each template covers a real architectural component of this project (Kafka KRaft, Redis dedup, Qdrant HNSW, Spring Kafka consumer config, event sourcing, RAG pipeline, Docker Compose, Micrometer). Using project-internal topics ensures the pre-trained `bge-small` model has seen related vocabulary, producing high-quality embeddings and making the demo queries reliably non-hedged.
+
+---
+
+## Cumulative Test Suite
+
+| Test class | Tests | Phase |
+|---|---|---|
+| `DeduplicationServiceTest` | 5 | Phase 2 |
+| `IngestionServiceTest` | 5 | Phase 2 |
+| `IngestionConsumerIntegrationTest` | 3 | Phase 2 |
+| `TextChunkerTest` | 7 | Phase 3 |
+| `EmbeddingClientTest` | 4 | Phase 3 |
+| `QdrantServiceTest` | 5 | Phase 3 |
+| `QueryControllerTest` | 7 | Phase 4 |
+| `QueryServiceTest` | 5 | Phase 4 |
+| `PromptBuilderTest` | 5 | Phase 4 |
+| `OllamaClientTest` | 3 | Phase 4 |
+| **Total** | **49** | |
+
+---
+
+## What's Next
 
 ### Phase 6 — Observability, Eval Set, Final Polish
 
 - Grafana dashboard JSON (importable, not manual setup)
 - Golden Q&A eval set + `precision@5` script
-- Consumer lag metric in Prometheus (via Kafka JMX or `kafka_consumer_lag_sum` from a JMX exporter)
+- Consumer lag metric in Prometheus (via Kafka JMX exporter or Micrometer Kafka binder)
+- `README.md` final polish with architecture diagram and design decision write-up for interview prep

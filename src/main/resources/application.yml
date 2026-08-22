@@ -87,6 +87,27 @@ spring:
     web-application-type: none
 
 ---
+# Demo profile: Phase 5 resilience demo.
+# Activates DemoProducer — publishes configurable batches with unique query-verifiable content.
+# CLI usage:
+#   java -jar target/streaming-rag-*.jar \
+#       --spring.profiles.active=demo \
+#       --spring.kafka.bootstrap-servers=localhost:29092 \
+#       --demo.prefix=fresh \
+#       --demo.doc-count=1
+spring:
+  config:
+    activate:
+      on-profile: demo
+  main:
+    web-application-type: none
+
+# Demo event parameters (can be overridden via CLI --demo.*)
+demo:
+  doc-count: 1
+  prefix: demo
+
+---
 # Consumer profile: headless ingestion daemon.
 #
 # web-application-type: servlet (not none) because we need an HTTP server to
