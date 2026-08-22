@@ -1,0 +1,13 @@
+# Default: normalize line endings to LF in the repo
+* text=auto eol=lf
+
+# Shell scripts must always be LF — CRLF breaks bash on Linux/macOS/WSL
+*.sh text eol=lf
+
+# Windows-only scripts can be CRLF
+*.ps1 text eol=crlf
+
+# Binary files — no line-ending conversion
+*.jar binary
+*.png binary
+*.jpg binary
