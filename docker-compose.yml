@@ -29,6 +29,8 @@ volumes:
   grafana-data:
   # bge-small model cache — survives container recreation without re-downloading ~134MB
   bge-model-cache:
+  # Ollama model weights — llama3.2:3b is ~2 GB; cached so re-pulls only happen on version bumps
+  ollama-data:
 
 services:
 
@@ -153,7 +155,7 @@ services:
   # pgvector on Postgres is a valid alternative — ask before switching.
   # -----------------------------------------------------------
   qdrant:
-    image: qdrant/qdrant:v1.9.0
+    image: qdrant/qdrant:v1.19.0
     hostname: qdrant
     networks: [ rag-net ]
     ports:
@@ -285,6 +287,59 @@ services:
         condition: service_healthy
     restart: on-failure
 
+
+  # -----------------------------------------------------------
+  # OLLAMA — local OpenAI-compatible LLM inference (Phase 4)
+  #
+  # Why Ollama over Anthropic/OpenAI?
+  #   No API key, no cost, fully reproducible on any machine with Docker.
+  #   Exposes /v1/chat/completions (OpenAI-compatible) — swap providers
+  #   by changing OLLAMA_BASE_URL + OLLAMA_MODEL, not the client code.
+  #
+  # Default model: llama3.2:3b (~2 GB, pulled by ollama-init on first start).
+  # Alternatives: mistral:7b, phi3:mini, gemma2:2b — set via OLLAMA_MODEL env.
+  # -----------------------------------------------------------
+  ollama:
+    profiles: [ app ]
+    image: ollama/ollama:latest
+    hostname: ollama
+    networks: [ rag-net ]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -sf http://localhost:11434/api/tags || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # -----------------------------------------------------------
+  # OLLAMA INIT — pulls the model once then exits.
+  # query-api depends on this completing before it starts.
+  # Model weights are stored in the ollama-data volume so subsequent
+  # starts load from disk in seconds, not re-download.
+  # -----------------------------------------------------------
+  ollama-init:
+    profiles: [ app ]
+    image: ollama/ollama:latest
+    networks: [ rag-net ]
+    volumes:
+      - ollama-data:/root/.ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    entrypoint: [ "/bin/sh", "-c" ]
+    command:
+      - |
+        MODEL=$${OLLAMA_MODEL:-llama3.2:3b}
+        echo "Pulling model: $$MODEL"
+        ollama pull $$MODEL
+        echo "=== Model pull complete ==="
+
   query-api:
     profiles: [ app ]
     build:
@@ -295,20 +350,17 @@ services:
       - "8080:8080"
     environment:
       SPRING_PROFILES_ACTIVE: query-api
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
       QDRANT_HOST: qdrant
       QDRANT_PORT: "6333"
       EMBEDDING_SERVICE_URL: http://embedding-service:8001
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      QUERY_TOP_K: ${QUERY_TOP_K:-5}
     depends_on:
-      kafka:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
       qdrant:
         condition: service_healthy
       embedding-service:
         condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
     restart: on-failure

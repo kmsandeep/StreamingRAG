@@ -54,7 +54,7 @@ Observability: Prometheus (9090) + Grafana (3000)
 | Ingestion consumer | Java 17, Spring Boot 3.2, Spring Kafka | Mature Kafka client; `AckMode.MANUAL_IMMEDIATE` for offset-level durability |
 | Chunking | Java (custom word-boundary splitter) | Configurable size/overlap; deterministic `{doc_id}_{index}` IDs, no tokenizer dependency |
 | Embedding service | Python 3.11, FastAPI, sentence-transformers | `bge-small-en-v1.5` runs locally — no API key needed; L2-normalized for cosine == dot-product |
-| Vector DB | Qdrant v1.9 | Purpose-built HNSW, filtered payload search, native upsert by ID (idempotent) |
+| Vector DB | Qdrant v1.19 | Purpose-built HNSW, filtered payload search, native upsert by ID (idempotent) |
 | Dedup / version tracking | Redis 7 | Sub-ms O(1) hash lookup; ~32 bytes per doc entry |
 | Query API | Java Spring Boot (same JAR, `query-api` profile) | Shared codebase; separate profile prevents running both on same port |
 | LLM | Anthropic Claude (claude-3-haiku) | Structured JSON output with citations; Phase 4 |
@@ -70,13 +70,14 @@ Observability: Prometheus (9090) + Grafana (3000)
 | **1** | Infrastructure skeleton (Kafka KRaft, Redis, Qdrant, Prometheus, Grafana) + sample producer | ✅ Done |
 | **2** | Ingestion consumer — SHA-256 dedup, DLQ, Micrometer metrics | ✅ Done |
 | **3** | Chunking + embedding pipeline → Qdrant (bge-small, local) | ✅ Done |
+| **3.1** | Integration hardening: Qdrant v1.19 batch API, camelCase DTO fix, Content-Type headers | ✅ Done |
 | **4** | Query API + Claude LLM integration | 🔜 Next |
 | **5** | Resilience & freshness demo script | 🔜 |
 | **6** | Observability dashboards, eval set, final polish | 🔜 |
 
 ---
 
-## Quick Start (Phases 1–3 fully operational)
+## Quick Start (Phases 1–3 + integration fixes fully operational)
 
 ### Prerequisites
 

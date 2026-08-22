@@ -1,5 +1,6 @@
 package org.sandeep.streamingrag.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -53,15 +54,31 @@ class QdrantServiceTest {
 
         RestTemplate restTemplate = new RestTemplate();
         mockServer = MockRestServiceServer.createServer(restTemplate);
-        qdrantService = new QdrantService(restTemplate, qdrantConfig);
+        qdrantService = new QdrantService(restTemplate, qdrantConfig, new ObjectMapper());
     }
 
     @Test
-    @DisplayName("upsertChunks calls POST /points?wait=true with correct point structure")
+    @DisplayName("upsertChunks calls PUT /points?wait=true with batch body format")
     void upsertChunks_callsCorrectEndpoint() {
         mockServer.expect(requestTo(BASE_URL + "/collections/" + COLLECTION + "/points?wait=true"))
-                .andExpect(method(HttpMethod.POST))
+                .andExpect(method(HttpMethod.PUT))
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(content().json(
+                        """
+                        {
+                          "batch": {
+                            "ids": ["6713a479-3c4e-3166-bab7-64f1a905176e"],
+                            "vectors": [[0.1, 0.2, 0.3]],
+                            "payloads": [{
+                              "doc_id": "doc-001",
+                              "chunk_id": "doc-001_0",
+                              "chunk_index": 0,
+                              "source": "test-source",
+                              "text": "Kafka eliminates ZooKeeper."
+                            }]
+                          }
+                        }
+                        """))
                 .andRespond(withSuccess(
                         """
                         {"result": {"operation_id": 1, "status": "completed"}, "status": "ok", "time": 0.001}

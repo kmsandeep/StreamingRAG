@@ -1,9 +1,15 @@
 package org.sandeep.streamingrag.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.sandeep.streamingrag.client.dto.ChunkEmbedding;
 import org.sandeep.streamingrag.config.QdrantConfig;
 import org.sandeep.streamingrag.model.Chunk;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
@@ -11,6 +17,8 @@ import org.springframework.web.client.RestTemplate;
 
 import jakarta.annotation.PostConstruct;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -55,10 +63,12 @@ public class QdrantService {
 
     private final RestTemplate restTemplate;
     private final QdrantConfig qdrantConfig;
+    private final ObjectMapper objectMapper;
 
-    public QdrantService(RestTemplate restTemplate, QdrantConfig qdrantConfig) {
+    public QdrantService(RestTemplate restTemplate, QdrantConfig qdrantConfig, ObjectMapper objectMapper) {
         this.restTemplate = restTemplate;
         this.qdrantConfig = qdrantConfig;
+        this.objectMapper = objectMapper;
     }
 
     /**
@@ -82,13 +92,15 @@ public class QdrantService {
     }
 
     private void createCollection(String url) {
-        Map<String, Object> body = Map.of(
-                "vectors", Map.of(
-                        "size", VECTOR_SIZE,
-                        "distance", DISTANCE
-                )
-        );
-        restTemplate.put(url, body);
+        String body = """
+                {
+                  "vectors": {
+                    "size": %d,
+                    "distance": "%s"
+                  }
+                }
+                """.formatted(VECTOR_SIZE, DISTANCE);
+        restTemplate.exchange(url, HttpMethod.PUT, jsonEntity(body), Map.class);
         log.info("[QDRANT] Created collection '{}' (size={}, distance={}).",
                 qdrantConfig.getCollection(), VECTOR_SIZE, DISTANCE);
     }
@@ -107,21 +119,63 @@ public class QdrantService {
     public void upsertChunks(List<Chunk> chunks, List<ChunkEmbedding> embeddings, String source) {
         if (chunks.isEmpty()) return;
 
-        List<Map<String, Object>> points = buildPoints(chunks, embeddings, source);
+        // Build a lookup map: chunk_id → vector
+        var vectorMap = new HashMap<String, List<Float>>();
+        for (ChunkEmbedding e : embeddings) {
+            vectorMap.put(e.chunkId(), e.vector());
+        }
+
+        // Qdrant batch format: parallel arrays of ids / vectors / payloads.
+        // This matches the PointsBatch schema that Qdrant v1.x deserializes correctly.
+        // Sending {"points":[...]} triggers a PointsList parse which requires an `ids`
+        // field at a different nesting level and causes a 400 "missing field `ids`" error.
+        var ids = new ArrayList<String>();
+        var vectors = new ArrayList<List<Float>>();
+        var payloads = new ArrayList<Map<String, Object>>();
+
+        for (Chunk c : chunks) {
+            if (!vectorMap.containsKey(c.chunkId())) continue;
+            // Deterministic UUID: same chunk_id → same UUID → idempotent upsert
+            ids.add(UUID.nameUUIDFromBytes(c.chunkId().getBytes(StandardCharsets.UTF_8)).toString());
+            vectors.add(vectorMap.get(c.chunkId()));
+            payloads.add(Map.of(
+                    "doc_id", c.docId(),
+                    "chunk_id", c.chunkId(),
+                    "chunk_index", c.chunkIndex(),
+                    "source", source,
+                    "text", c.text()
+            ));
+        }
 
         String url = qdrantConfig.getBaseUrl()
                 + "/collections/" + qdrantConfig.getCollection()
                 + "/points?wait=true";
 
-        Map<String, Object> body = Map.of("points", points);
-        ResponseEntity<Map> response = restTemplate.postForEntity(url, body, Map.class);
-
-        if (!response.getStatusCode().is2xxSuccessful()) {
-            throw new RuntimeException(
-                    "Qdrant upsert failed with status " + response.getStatusCode());
+        try {
+            String idsJson      = objectMapper.writeValueAsString(ids);
+            String vectorsJson  = objectMapper.writeValueAsString(vectors);
+            String payloadsJson = objectMapper.writeValueAsString(payloads);
+            String body = """
+                    {
+                      "batch": {
+                        "ids":      %s,
+                        "vectors":  %s,
+                        "payloads": %s
+                      }
+                    }
+                    """.formatted(idsJson, vectorsJson, payloadsJson);
+            log.info("Request: {}, {}", url, body);
+            ResponseEntity<Map> response =
+                    restTemplate.exchange(url, HttpMethod.PUT, jsonEntity(body), Map.class);
+            if (!response.getStatusCode().is2xxSuccessful()) {
+                throw new RuntimeException(
+                        "Qdrant upsert failed with status " + response.getStatusCode());
+            }
+        } catch (JsonProcessingException e) {
+            throw new RuntimeException("Failed to serialize upsert payload", e);
         }
         log.info("[QDRANT] Upserted {} point(s) to collection '{}'.",
-                points.size(), qdrantConfig.getCollection());
+                ids.size(), qdrantConfig.getCollection());
     }
 
     /**
@@ -142,51 +196,117 @@ public class QdrantService {
                 + "/collections/" + qdrantConfig.getCollection()
                 + "/points/delete?wait=true";
 
-        Map<String, Object> body = Map.of(
-                "filter", Map.of(
-                        "must", List.of(
-                                Map.of("key", "doc_id", "match", Map.of("value", docId))
-                        )
-                )
-        );
-
-        ResponseEntity<Map> response = restTemplate.postForEntity(url, body, Map.class);
-        if (!response.getStatusCode().is2xxSuccessful()) {
-            throw new RuntimeException(
-                    "Qdrant delete failed for doc_id=" + docId + " status=" + response.getStatusCode());
+        try {
+            // objectMapper.writeValueAsString escapes the value, preventing JSON injection
+            String docIdJson = objectMapper.writeValueAsString(docId);
+            String body = """
+                    {
+                      "filter": {
+                        "must": [
+                          {
+                            "key": "doc_id",
+                            "match": { "value": %s }
+                          }
+                        ]
+                      }
+                    }
+                    """.formatted(docIdJson);
+            ResponseEntity<Map> response = restTemplate.postForEntity(url, jsonEntity(body), Map.class);
+            if (!response.getStatusCode().is2xxSuccessful()) {
+                throw new RuntimeException(
+                        "Qdrant delete failed for doc_id=" + docId + " status=" + response.getStatusCode());
+            }
+        } catch (JsonProcessingException e) {
+            throw new RuntimeException("Failed to serialize delete filter for doc_id=" + docId, e);
         }
         log.info("[QDRANT] Deleted all points for doc_id='{}' from collection '{}'.",
                 docId, qdrantConfig.getCollection());
     }
 
+
+    /**
+     * Searches for the top-k most similar vectors to the given query vector.
+     *
+     * POST /collections/{name}/points/search
+     *   vector:       the query embedding (same dimension as stored vectors)
+     *   limit:        max number of results to return
+     *   with_payload: true — we need doc_id, chunk_id, text for the LLM prompt
+     *
+     * Why score_threshold is not set here?
+     *   Minimum score filtering is handled in QueryService — keeping the threshold
+     *   configurable at the service layer (not baked into the Qdrant call) makes it
+     *   easy to tune without changing client code.
+     *
+     * @param queryVector L2-normalised embedding of the question
+     * @param topK        number of results to retrieve (typically 5)
+     * @return list of scored points, ordered by score descending (Qdrant default)
+     */
+    @SuppressWarnings("unchecked")
+    public List<org.sandeep.streamingrag.model.ScoredPoint> searchByVector(
+            List<Float> queryVector, int topK) {
+
+        String url = qdrantConfig.getBaseUrl()
+                + "/collections/" + qdrantConfig.getCollection()
+                + "/points/search";
+
+        try {
+            String vectorJson   = objectMapper.writeValueAsString(queryVector);
+            String body = """
+                    {
+                      "vector":       %s,
+                      "limit":        %d,
+                      "with_payload": true
+                    }
+                    """.formatted(vectorJson, topK);
+
+            ResponseEntity<Map> response =
+                    restTemplate.exchange(url, HttpMethod.POST, jsonEntity(body), Map.class);
+
+            if (!response.getStatusCode().is2xxSuccessful() || response.getBody() == null) {
+                throw new RuntimeException(
+                        "Qdrant search failed with status " + response.getStatusCode());
+            }
+
+            List<Map<String, Object>> hits =
+                    (List<Map<String, Object>>) response.getBody().get("result");
+
+            if (hits == null || hits.isEmpty()) {
+                log.debug("[QDRANT] Search returned 0 results for top-k={}", topK);
+                return java.util.Collections.emptyList();
+            }
+
+            List<org.sandeep.streamingrag.model.ScoredPoint> results = new java.util.ArrayList<>();
+            for (Map<String, Object> hit : hits) {
+                Map<String, Object> payload = (Map<String, Object>) hit.get("payload");
+                if (payload == null) continue;
+
+                float score = ((Number) hit.get("score")).floatValue();
+                results.add(new org.sandeep.streamingrag.model.ScoredPoint(
+                        (String) payload.get("doc_id"),
+                        (String) payload.get("chunk_id"),
+                        payload.get("chunk_index") instanceof Number n ? n.intValue() : 0,
+                        (String) payload.getOrDefault("source", ""),
+                        (String) payload.getOrDefault("text", ""),
+                        score
+                ));
+            }
+
+            log.info("[QDRANT] Search returned {} result(s), top score={}",
+                    results.size(), results.isEmpty() ? 0 : results.get(0).score());
+            return results;
+
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new RuntimeException("Failed to serialize search vector", e);
+        }
+    }
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
-    private List<Map<String, Object>> buildPoints(
-            List<Chunk> chunks, List<ChunkEmbedding> embeddings, String source) {
-
-        // Build a lookup map: chunk_id → vector (EmbedResponse preserves order,
-        // but using a map is safer if the embedding service ever reorders results).
-        var vectorMap = new java.util.HashMap<String, List<Float>>();
-        for (ChunkEmbedding e : embeddings) {
-            vectorMap.put(e.chunkId(), e.vector());
-        }
-
-        return chunks.stream()
-                .filter(c -> vectorMap.containsKey(c.chunkId()))
-                .map(c -> Map.<String, Object>of(
-                        // Deterministic UUID: same chunk_id → same UUID → idempotent upsert
-                        "id", UUID.nameUUIDFromBytes(c.chunkId().getBytes(StandardCharsets.UTF_8)).toString(),
-                        "vector", vectorMap.get(c.chunkId()),
-                        "payload", Map.of(
-                                "doc_id", c.docId(),
-                                "chunk_id", c.chunkId(),
-                                "chunk_index", c.chunkIndex(),
-                                "source", source,
-                                "text", c.text()
-                        )
-                ))
-                .toList();
+    private HttpEntity<String> jsonEntity(String body) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return new HttpEntity<>(body, headers);
     }
 }
+

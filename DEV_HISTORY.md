@@ -203,6 +203,68 @@ This is the correct termination condition — if we consumed to the end of the t
 
 ---
 
+## Phase 3 — Post-commit Integration Fixes
+
+**Status:** Uncommitted (working directory). Discovered during first full end-to-end run against real Docker Compose infrastructure.
+
+### Issue 1: Qdrant v1.9 image caused 400 errors on `PUT /collections/{name}`
+
+**Symptom:** Consumer started but `createCollectionIfAbsent()` threw `400 Bad Request` — the collection was never created, so every upsert call failed with `404 Not Found`.
+
+**Root cause:** The `qdrant/qdrant:v1.9.0` image in docker-compose.yml was the version targeted during Phase 3 design, but the locally pulled image resolved to a release with stricter request parsing. The `createCollection()` call used `restTemplate.put(url, body)` where `body` was a `Map<String, Object>`. Spring's `RestTemplate` serializes `Map` bodies as `application/x-www-form-urlencoded` when no explicit content type is set, not as JSON. Qdrant rejected it with 400.
+
+**Fix:** Two changes together:
+1. Upgraded Qdrant to `v1.19.0` — the current stable release — to avoid running on a potentially buggy intermediate version.
+2. Changed `createCollection()` to use `restTemplate.exchange(url, HttpMethod.PUT, jsonEntity(body), Map.class)` where `jsonEntity()` wraps a raw JSON string with explicit `Content-Type: application/json`. This guarantees the correct wire format regardless of RestTemplate's content-negotiation heuristics.
+
+**Lesson:** Never pass `Map` bodies to `restTemplate.put()` or `postForEntity()` when the target API expects JSON. RestTemplate's content-type inference for `Map` is unreliable. Use `HttpEntity<String>` with an explicit `Content-Type: application/json` header, or switch to `WebClient`.
+
+### Issue 2: Qdrant points upsert 400 — wrong request schema (PointsList vs PointsBatch)
+
+**Symptom:** `upsertChunks()` received `400 Bad Request` with a Qdrant error body: `"missing field 'ids' at line 1"`.
+
+**Root cause:** The Phase 3 implementation sent:
+```json
+{ "points": [ {"id": "uuid", "vector": [...], "payload": {...}} ] }
+```
+This is Qdrant's `PointsList` format. Qdrant's REST router maps `PUT /collections/{name}/points` to the `UpsertPoints` handler which can accept either `PointsList` or `PointsBatch`. With the `PointsBatch` parser active, the outer `points` key is not recognized and the required `ids` array at the batch level is reported missing.
+
+**Fix:** Switched to the `PointsBatch` format with parallel arrays:
+```json
+{
+  "batch": {
+    "ids":      ["uuid1", "uuid2"],
+    "vectors":  [[...], [...]],
+    "payloads": [{...}, {...}]
+  }
+}
+```
+This is more efficient (avoids per-point JSON object nesting) and unambiguous to the Qdrant parser. Also changed `postForEntity` → `restTemplate.exchange(url, HttpMethod.PUT, ...)` since upsert is semantically a PUT (idempotent write), not a POST.
+
+### Issue 3: Python DTO field `chunk_id` vs Java `chunkId` — silent null on deserialization
+
+**Symptom:** Vectors were upserted to Qdrant but all had empty payloads. The `vectorMap` lookup in `upsertChunks()` always missed — no chunk IDs matched — so the parallel arrays were empty and nothing was written.
+
+**Root cause:** The Python `ChunkEmbedding` model used `chunk_id: str` (snake_case). Jackson (Java) maps `chunkId` → JSON field `chunkId` by default. When the embedding service responded with `"chunk_id": "doc-001_0"`, Jackson found no matching field on the Java `ChunkEmbedding` record (which has `chunkId()`) and silently ignored it — deserialized value was `null`. The `vectorMap` was built with `null` keys; `vectorMap.containsKey(c.chunkId())` always returned `false`.
+
+**Fix:** Renamed Python DTOs from `chunk_id` → `chunkId` in both `ChunkInput` and `ChunkEmbedding` in `embedding-service/main.py`. The Python–Java boundary must use identical JSON field names. No `@JsonProperty` annotation was added to the Java record to keep the code minimal; instead the Python service now matches Java's naming convention.
+
+**Alternative considered:** Add `@JsonProperty("chunk_id")` to the Java record. Rejected — it forces the Java side to carry the Python convention. Since we own both sides, it is cleaner to align them at the canonical name.
+
+### Issue 4: `QdrantServiceTest` hardcoded UUID mismatch after `chunkId` fix
+
+**Symptom:** `QdrantServiceTest.upsertChunks_callsCorrectEndpoint` failed with:
+```
+batch.ids[] Expected: 9ef1a0be-... but none found
+batch.ids[] Unexpected: 6713a479-...
+```
+
+**Root cause:** `UUID.nameUUIDFromBytes("doc-001_0".getBytes(UTF_8))` is deterministic but the previous test used a hardcoded UUID that was computed when the chunk ID format was different. After the `chunkId` rename and batch-format refactor, the UUID computation was unchanged but the test's expected JSON body was stale.
+
+**Fix:** Recomputed the correct UUID for `"doc-001_0"` → `6713a479-3c4e-3166-bab7-64f1a905176e` and updated the hardcoded assertion. Also updated the test's `@DisplayName` to reflect the new batch format and HTTP method.
+
+---
+
 ## Test Suite Summary
 
 | Test class | Tests | Scope | Tools |
@@ -215,7 +277,7 @@ This is the correct termination condition — if we consumed to the end of the t
 | `IngestionConsumerIntegrationTest` | 3 | Integration | `@EmbeddedKafka`, `@SpringBootTest`, `@MockBean` |
 | **Total** | **29** | | |
 
-All 29 tests pass as of Phase 3 commit `8573c59`.
+All 29 tests pass as of Phase 3 integration-fix changes (uncommitted working directory).
 
 ---
 

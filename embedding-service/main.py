@@ -83,14 +83,14 @@ Instrumentator().instrument(app).expose(app)
 # ---------------------------------------------------------------------------
 
 class ChunkInput(BaseModel):
-    """A single chunk to embed. chunk_id is echoed back in the response so the
+    """A single chunk to embed. chunkId is echoed back in the response so the
     caller can correlate vectors with chunk metadata without relying on array ordering."""
-    chunk_id: str
+    chunkId: str
     text: str
 
 
 class ChunkEmbedding(BaseModel):
-    chunk_id: str
+    chunkId: str
     vector: List[float]
 
 
@@ -153,7 +153,7 @@ def embed(request: EmbedRequest):
     )
 
     embeddings = [
-        ChunkEmbedding(chunk_id=chunk.chunk_id, vector=vec.tolist())
+        ChunkEmbedding(chunkId=chunk.chunkId, vector=vec.tolist())
         for chunk, vec in zip(request.chunks, vectors)
     ]
 

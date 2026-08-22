@@ -1,28 +1,38 @@
+# =============================================================
+# Embedding Service Dockerfile
+#
+# Build context: ./embedding-service/
+# Stage 1: install deps + pre-download model (heavy, cached)
+# Final:   slim runtime image
+# =============================================================
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install dependencies before copying source (layer cache: only re-runs when requirements.txt changes)
-# --index-url: use PyTorch CPU-only wheel index to avoid pulling the ~4GB CUDA build.
-COPY requirements.txt .
+# Copy project definition first — layer cache: deps only reinstall when
+# pyproject.toml changes, not on every source change.
+COPY pyproject.toml .
+
+# Copy source package before pip install (setuptools needs it for editable installs)
+COPY src/ ./src/
+
+# Install runtime deps.
+# --extra-index-url: CPU-only PyTorch wheel (~600 MB vs ~4 GB CUDA build).
+# pip install ".[dev]" includes test extras — omit in production.
 RUN pip install --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cpu \
-    -r requirements.txt
+    .
 
-COPY main.py .
-
-# Pre-download the bge-small model into the image layer so container startup is instant.
-# Without this, the first container run triggers a ~134MB download from Hugging Face,
-# which fails in air-gapped environments and adds 30-60s to startup time.
-#
-# The model is stored at /root/.cache/huggingface/hub inside the image.
-# If a named Docker volume is mounted there (see docker-compose.yml), the volume
-# takes precedence — allowing model updates without rebuilding the image.
+# Pre-download bge-small into the image layer.
+# Without this, first container start triggers a ~134 MB Hugging Face download.
+# A named Docker volume (bge-model-cache) is mounted at runtime to persist the
+# model across container restarts without re-downloading.
 RUN python -c "\
 from sentence_transformers import SentenceTransformer; \
-model = SentenceTransformer('BAAI/bge-small-en-v1.5'); \
-print('Model pre-download complete. Dim:', model.get_sentence_embedding_dimension())"
+m = SentenceTransformer('BAAI/bge-small-en-v1.5'); \
+print('Model pre-download complete. Dim:', m.get_sentence_embedding_dimension())"
 
 EXPOSE 8001
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+# Entry point: uvicorn targets the module-level `app` instance in app.py
+CMD ["uvicorn", "embedding_service.app:app", "--host", "0.0.0.0", "--port", "8001"]

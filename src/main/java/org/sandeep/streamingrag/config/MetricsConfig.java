@@ -62,7 +62,15 @@ public final class MetricsConfig {
      */
     public static final String RESULT_DEAD_LETTERED = "dead_lettered";
 
+
+    /**
+     * Timer — end-to-end query latency: embed question + Qdrant search + LLM call.
+     * In Prometheus: rag_query_latency_seconds_bucket (histogram)
+     * Use histogram_quantile(0.95, ...) for p95 query latency in Grafana.
+     */
+    public static final String QUERY_LATENCY = "rag.query.latency";
     private MetricsConfig() {
         throw new UnsupportedOperationException("Constants class");
     }
 }
+
